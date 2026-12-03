@@ -11,17 +11,30 @@ function setup({
   const timers = new Map();
   const events = [];
   const notes = [];
+  const seekCalls = [];
   let audio;
   const handlers = {};
   const location = { href: "https://www.youtube.com/watch?v=first" };
+  let playerDuration = null;
   const video = {
     paused: false, muted: false, volume: 1, playbackRate: 1, currentTime: 0, duration: 100,
     pause() { this.paused = true; },
     play() { this.paused = false; return Promise.resolve(); }
   };
   let player = {
-    dispatchEvent: event => events.push(event),
-    querySelector: selector => selector === "video" ? video : null
+    dispatchEvent(event) {
+      events.push(event);
+      if (event.type === "keydown") {
+        video.currentTime = (playerDuration ?? video.duration) * Number(event.key) / 10;
+      }
+    },
+    querySelector: selector => selector === "video" ? video : null,
+    getDuration: () => playerDuration ?? video.duration,
+    getCurrentTime: () => video.currentTime,
+    seekTo(timecode, allowSeekAhead) {
+      seekCalls.push({ timecode, allowSeekAhead });
+      video.currentTime = timecode;
+    }
   };
   let listener;
   let connectListener;
@@ -82,7 +95,8 @@ function setup({
   });
 
   return {
-    events, location, video, notes,
+    events, location, video, notes, seekCalls,
+    setPlayerDuration(duration) { playerDuration = duration; },
     suspendAudio() { audio.state = "suspended"; },
     connect() {
       const updates = [];
@@ -885,6 +899,25 @@ Deno.test("live pads do not restart already playing video", () => {
   const app = setup();
   app.video.play = () => { throw new Error("unexpected play"); };
   assert.equal(app.send("trigger", { key: "5" }).ok, true);
+});
+
+Deno.test("default pads and sequence steps dispatch YouTube number shortcuts", () => {
+  const app = setup();
+  app.video.duration = 19.7;
+  app.setPlayerDuration(20);
+
+  assert.equal(app.send("status").videoDuration, 20);
+  assert.equal(app.send("trigger", { key: "1" }).ok, true);
+  assert.equal(app.video.currentTime, 2);
+  assert.deepEqual(app.events.map(({ type, key }) => [type, key]), [
+    ["keydown", "1"], ["keyup", "1"]
+  ]);
+
+  app.send("play", { sequence: ["2"], bpm: 120 });
+  assert.equal(app.video.currentTime, 4);
+  assert.deepEqual(app.events.slice(-2).map(({ type, key }) => [type, key]), [
+    ["keydown", "2"], ["keyup", "2"]
+  ]);
 });
 
 Deno.test("recorded pad times seek exactly on live pads and sequencer steps", () => {

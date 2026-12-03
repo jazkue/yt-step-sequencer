@@ -54,8 +54,9 @@
   }
 
   function state() {
-    const video = document.querySelector(".html5-video-player")?.querySelector("video");
-    const duration = video?.duration;
+    const player = document.querySelector(".html5-video-player");
+    const video = player?.querySelector("video");
+    const duration = video ? getVideoDuration(player, video) : null;
     return {
       playing: sequence !== null, sequence, bpm, currentStep, stepValue, stepSerial,
       timingDelays, playbackError, padValue, randomizeOnStart, prohibitedPads, lockedSteps,
@@ -123,9 +124,35 @@
     );
   }
 
-  function digitToTimecode(digit, duration) {
-    const keyNumber = Number(digit);
-    return (duration * keyNumber) / 10;
+  function dispatchDigit(player, key) {
+    const options = {
+      key,
+      code: `Digit${key}`,
+      keyCode: 48 + Number(key),
+      which: 48 + Number(key),
+      bubbles: true,
+      cancelable: true
+    };
+    player.dispatchEvent(new KeyboardEvent("keydown", options));
+    player.dispatchEvent(new KeyboardEvent("keyup", options));
+  }
+
+  function getVideoDuration(player, video) {
+    const duration = typeof player?.getDuration === "function"
+      ? player.getDuration()
+      : video.duration;
+    return Number.isFinite(duration) && duration >= 0 ? duration : null;
+  }
+
+  function getVideoCurrentTime(player, video) {
+    return typeof player.getCurrentTime === "function"
+      ? player.getCurrentTime()
+      : video.currentTime;
+  }
+
+  function seekVideoTo(player, video, timecode) {
+    if (typeof player.seekTo === "function") player.seekTo(timecode, true);
+    else video.currentTime = timecode;
   }
 
   function notifyObservers(message) {
@@ -213,9 +240,9 @@
     stepValue = sequence[currentStep];
     if (stepValue !== "" && !prohibitedPads.includes(stepValue)) {
       if (Object.prototype.hasOwnProperty.call(recordedPadTimes, stepValue)) {
-        video.currentTime = recordedPadTimes[stepValue];
+        seekVideoTo(player, video, recordedPadTimes[stepValue]);
       } else {
-        video.currentTime = digitToTimecode(stepValue, video.duration);
+        dispatchDigit(player, stepValue);
       }
       padValue = stepValue;
     }
@@ -403,12 +430,14 @@
         sendResponse({ ok: false, error: "Enter a digit from 0 to 9." });
         return;
       }
-      const video = document.querySelector(".html5-video-player")?.querySelector("video");
-      if (!currentVideoId() || !video || !Number.isFinite(video.currentTime)) {
+      const player = document.querySelector(".html5-video-player");
+      const video = player?.querySelector("video");
+      const timecode = video ? getVideoCurrentTime(player, video) : null;
+      if (!currentVideoId() || !video || !Number.isFinite(timecode)) {
         sendResponse({ ok: false, error: "The video time is not available yet." });
         return;
       }
-      sendResponse({ ok: true, timecode: video.currentTime });
+      sendResponse({ ok: true, timecode });
       return;
     }
     if (message.type === `${MESSAGE_PREFIX}trigger`) {
@@ -432,8 +461,8 @@
         return;
       }
       const timecode = message.timecode;
-      if (timecode !== undefined) video.currentTime = timecode;
-      else video.currentTime = digitToTimecode(message.key, video.duration);
+      if (timecode !== undefined) seekVideoTo(player, video, timecode);
+      else dispatchDigit(player, message.key);
       if (video.paused) {
         const attempt = generation;
         const videoControlAttempt = videoControlVersion;
@@ -457,22 +486,25 @@
         sendResponse({ ok: false, error: "Choose a valid seek direction." });
         return;
       }
-      const video = document.querySelector(".html5-video-player")?.querySelector("video");
-      if (!currentVideoId() || !video || !Number.isFinite(video.currentTime)) {
+      const player = document.querySelector(".html5-video-player");
+      const video = player?.querySelector("video");
+      const currentTime = video ? getVideoCurrentTime(player, video) : null;
+      if (!currentVideoId() || !video || !Number.isFinite(currentTime)) {
         sendResponse({ ok: false, error: "The video time is not available yet." });
         return;
       }
       const ranges = video.seekable;
       const start = ranges?.length ? ranges.start(0) : 0;
-      const end = Number.isFinite(video.duration)
-        ? video.duration
+      const duration = getVideoDuration(player, video);
+      const end = duration !== null
+        ? duration
         : ranges?.length ? ranges.end(ranges.length - 1) : null;
       if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) {
         sendResponse({ ok: false, error: "The video seek range is not available yet." });
         return;
       }
       const offset = message.direction === "forward" ? 5 : -5;
-      video.currentTime = Math.max(start, Math.min(end, video.currentTime + offset));
+      seekVideoTo(player, video, Math.max(start, Math.min(end, currentTime + offset)));
       sendResponse({ ok: true });
       return;
     }
@@ -503,12 +535,13 @@
         sendResponse({ ok: false, error: "Enter a valid timecode." });
         return;
       }
-      const video = document.querySelector(".html5-video-player")?.querySelector("video");
-      if (!video) {
+      const player = document.querySelector(".html5-video-player");
+      const video = player?.querySelector("video");
+      if (!player || !video) {
         sendResponse({ ok: false, error: "Open a YouTube video and wait for the player to load." });
         return;
       }
-      video.currentTime = message.timecode;
+      seekVideoTo(player, video, message.timecode);
       sendResponse({ ok: true });
       return;
     }

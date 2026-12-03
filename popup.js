@@ -53,6 +53,8 @@ let lastVideoSpeed = null;
 let speedNeedsReset = true;
 let videoAvailable = false;
 let selectedStep = null;
+let stepEntryMode = false;
+let stepDraft = null;
 let lastStepSerial = -1;
 let prohibitedPads = new Set();
 let lockedSteps = new Set();
@@ -138,6 +140,8 @@ function applyChorus(session) {
   }
   syncPadLocks(session);
   if (reset) {
+    stepDraft = null;
+    if (selectedStep !== null) selectStep(null);
     setSequence(voice.sequence);
     prohibitedPads = new Set(voice.prohibitedPads);
     updateProhibitedPadControls();
@@ -213,7 +217,7 @@ function applyChorus(session) {
           state = await send("sync-clock", { bpm: session.bpm, clock: session.clock });
         } else {
           state = await send("play", {
-            sequence: inputs.map(input => input.value), bpm: session.bpm, clock: session.clock,
+            sequence: committedSequence(), bpm: session.bpm, clock: session.clock,
             randomize: connectBox.checked, prohibitedPads: [...prohibitedPads],
             includeEmptySteps, recordedPadTimes: { ...recordedPadTimes }, lockedSteps: [...lockedSteps]
           });
@@ -345,7 +349,7 @@ function appendStep(value) {
   input.value = value;
   input.setAttribute("aria-label", `step ${index + 1}`);
   input.addEventListener("focus", () => {
-    selectStep(index);
+    if (selectedStep !== index) selectStep(index);
     input.select();
   });
   input.addEventListener("pointerup", () => {
@@ -358,22 +362,7 @@ function appendStep(value) {
       return;
     }
     if (validStep(input.value)) {
-      if (playing && tabId !== null) updateLive({ step: index, value: input.value });
-      else {
-        status.classList.remove("error");
-        if (tabId !== null) updateState({ playing: false, currentStep: -1 });
-        else showGuidance();
-        const sequence = inputs.map(item => item.value);
-        if (sequence.every(validStep)) {
-          enqueue(async () => {
-            try {
-              await saveVoice({ sequence });
-            } catch (error) {
-              showStatus(error.message || "could not save the sequence.", true);
-            }
-          });
-        }
-      }
+      if (stepDraft?.index !== index) saveStep(index);
     } else {
       showStatus("steps must be empty or a digit from 0 to 9.", true);
     }
@@ -390,13 +379,44 @@ function appendStep(value) {
   updateStepLock(index);
 }
 
+function saveStep(index) {
+  const value = inputs[index].value;
+  if (playing && tabId !== null) updateLive({ step: index, value });
+  else {
+    status.classList.remove("error");
+    if (tabId !== null) updateState({ playing: false, currentStep: -1 });
+    else showGuidance();
+    const sequence = inputs.map(item => item.value);
+    if (sequence.every(validStep)) {
+      enqueue(async () => {
+        try {
+          await saveVoice({ sequence });
+        } catch (error) {
+          showStatus(error.message || "could not save the sequence.", true);
+        }
+      });
+    }
+  }
+}
+
 function setSequence(sequence) {
+  const draftValue = stepDraft && stepDraft.index < sequence.length
+    ? inputs[stepDraft.index].value : null;
+  if (stepDraft && stepDraft.index >= sequence.length) {
+    stepDraft = null;
+    selectStep(null);
+    showStatus("the step being edited was removed.", true);
+  }
   while (inputs.length < sequence.length) appendStep("");
   while (inputs.length > sequence.length) {
     inputs.pop().parentElement.remove();
     lockButtons.pop();
   }
   inputs.forEach((input, index) => { input.value = sequence[index]; });
+  if (stepDraft) {
+    stepDraft.original = sequence[stepDraft.index];
+    inputs[stepDraft.index].value = draftValue;
+  }
   inputs.forEach((_, index) => updateStepLock(index));
   removeStepButton.disabled = inputs.length === 1;
   if (selectedStep !== null && selectedStep >= inputs.length) selectStep(null);
@@ -419,12 +439,19 @@ function updateStepLock(index) {
 }
 
 function setLockedSteps(indices) {
+  if (stepDraft && indices.includes(stepDraft.index)) {
+    inputs[stepDraft.index].value = stepDraft.original;
+    stepDraft = null;
+    selectStep(null);
+    showStatus("step locked before the edit was saved.", true);
+  }
   lockedSteps = new Set(indices);
   inputs.forEach((_, index) => updateStepLock(index));
   removeStepButton.disabled = inputs.length === 1;
 }
 
 function toggleStepLock(index) {
+  if (stepDraft?.index === index) selectStep(null);
   if (!lockedSteps.has(index) && !validStep(inputs[index].value)) {
     showGuidance();
     return;
@@ -850,6 +877,7 @@ function assignSelectedStep(value) {
   const input = inputs[selectedStep];
   input.value = value;
   input.dispatchEvent(new Event("input", { bubbles: true }));
+  if (!stepEntryMode) return;
   const stepHasFocus = inputs.includes(document.activeElement);
   advanceStep();
   if (stepHasFocus) inputs[selectedStep].focus();
@@ -888,6 +916,12 @@ document.addEventListener("keydown", event => {
     return;
   }
   controlTap = false;
+  if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey &&
+      selectedStep !== null && !stepEntryMode &&
+      (inputs.includes(event.target) || [...padButtons.values()].includes(event.target))) {
+    selectStep(null);
+    return;
+  }
   if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
   if ((event.key === " " || event.key === "Tab") && selectedStep !== null &&
       (inputs.includes(event.target) || [...padButtons.values()].includes(event.target) ||
@@ -937,7 +971,11 @@ document.addEventListener("keydown", event => {
       event.target !== bpmDecrease && event.target !== bpmIncrease) {
     if (lockButtons.includes(event.target)) return;
     event.preventDefault();
-    advanceStep();
+    if (stepEntryMode) advanceStep();
+    else {
+      if (inputs.includes(document.activeElement)) document.activeElement.blur();
+      selectStep(null);
+    }
   } else if (event.key === "Escape" && selectedStep !== null) {
     event.preventDefault();
     if (inputs.includes(document.activeElement)) document.activeElement.blur();
@@ -1003,13 +1041,28 @@ steps.addEventListener("drop", event => {
   const key = event.dataTransfer.getData("application/x-yt-pad");
   const input = label.querySelector("input");
   if (!validStep(key) || !input) return;
+  selectStep(inputs.indexOf(input));
   input.value = key;
   input.dispatchEvent(new Event("input", { bubbles: true }));
-  selectStep(inputs.indexOf(input));
 });
 
-function selectStep(index) {
+function selectStep(index, entryMode = false) {
+  if (stepDraft && (index !== stepDraft.index || entryMode)) {
+    const { index: draftIndex, original } = stepDraft;
+    stepDraft = null;
+    const input = inputs[draftIndex];
+    if (input && !validStep(input.value)) {
+      input.value = original;
+      showStatus("steps must be empty or a digit from 0 to 9.", true);
+    } else if (input && input.value !== original && !lockedSteps.has(draftIndex)) {
+      saveStep(draftIndex);
+    }
+  }
   selectedStep = index;
+  stepEntryMode = index !== null && entryMode;
+  if (index !== null && !stepEntryMode && !stepDraft && !lockedSteps.has(index)) {
+    stepDraft = { index, original: inputs[index].value };
+  }
   for (const [step, label] of [...steps.children].entries()) {
     label.classList.toggle("selected", step === index);
     if (step === index) inputs[step].setAttribute("aria-current", "step");
@@ -1020,7 +1073,7 @@ function selectStep(index) {
 
 function advanceStep() {
   const completed = selectedStep === inputs.length - 1;
-  selectStep(selectedStep === null ? 0 : (selectedStep + 1) % inputs.length);
+  selectStep(selectedStep === null ? 0 : (selectedStep + 1) % inputs.length, true);
   if (connectBox.checked) {
     setConnected(false);
   }
@@ -1033,6 +1086,12 @@ nextStepButton.addEventListener("click", advanceStep);
 
 function validStep(value) {
   return typeof value === "string" && /^[0-9]?$/.test(value);
+}
+
+function committedSequence() {
+  return inputs.map((input, index) =>
+    stepDraft?.index === index ? stepDraft.original : input.value
+  );
 }
 
 function randomSequence() {
@@ -1155,7 +1214,7 @@ function showGuidance() {
   } else if (selectedStep !== null && lockedSteps.has(selectedStep)) {
     showStatus("step locked. unlock to edit.");
   } else if (selectedStep !== null) {
-    showStatus("press pad to save step.");
+    showStatus(stepEntryMode ? "press pad to save step." : "press enter or click outside to save step.");
   } else {
     showStatus(playing ? "playing. edit steps or bpm live." : "press play to start.");
   }

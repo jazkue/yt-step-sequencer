@@ -51,6 +51,9 @@ async function setup({
       document.activeElement = this;
       this.listeners.focus?.();
     }
+    blur() {
+      if (document.activeElement === this) document.activeElement = null;
+    }
     contains(element) { return this === element || this.children.some(child => child.contains(element)); }
     scrollIntoView() { this.scrolledIntoView = true; }
     requestSubmit() { this.submissions = (this.submissions || 0) + 1; }
@@ -311,6 +314,8 @@ async function setup({
     closeAll: () => elements.get("#close-all-windows").listeners.click(),
     tap: time => { now = time; elements.get("#tap-tempo").listeners.click(); },
     selectStep: index => runInContext(`selectStep(${index})`, context),
+    selectEntryStep: index => runInContext(`selectStep(${index}, true)`, context),
+    nextStep: () => elements.get("#next-step").listeners.click(),
     focusStep: index => steps.children[index].children[0].focus(),
     pressKey: (key, timeStamp, options = {}) => {
       let prevented = false;
@@ -321,8 +326,8 @@ async function setup({
       return prevented;
     },
     releaseKey: (key, options = {}) => document.listeners.keyup[0]({ key, ...options }),
-    pointerDown: () => {
-      for (const listener of document.listeners.pointerdown) listener({ target: elements.get("#pad-mode") });
+    pointerDown: (target = elements.get("#pad-mode")) => {
+      for (const listener of document.listeners.pointerdown) listener({ target });
     },
     blurWindow: () => windowListeners.blur(),
     clickPad: (key, event = { detail: 1 }) => {
@@ -1043,7 +1048,7 @@ Deno.test("space uses video playback availability and error handling", async () 
   assert.equal(app.videoPlayback.disabled, false);
 });
 
-Deno.test("assigning pads advances the selected step with mouse and keyboard", async () => {
+Deno.test("clicked step keeps a draft until Enter or an outside click", async () => {
   const messages = [];
   const app = await setup({
     prohibitedPads: ["4"],
@@ -1060,25 +1065,89 @@ Deno.test("assigning pads advances the selected step with mouse and keyboard", a
   app.pressKey("9");
   await app.settle();
   assert.equal(app.steps.children[0].children[0].value, "9");
-  assert.equal(app.steps.children[1].classList.contains("selected"), true);
-  assert.equal(app.activeElement(), app.steps.children[1].children[0]);
+  assert.equal(app.steps.children[0].classList.contains("selected"), true);
+  assert.equal(app.storageSets.some(value => value.sequence?.[0] === "9"), false);
+  await app.clickPad("3");
+  assert.equal(app.steps.children[0].children[0].value, "3");
+  await app.clickPad("4");
+  assert.equal(app.steps.children[0].children[0].value, "4");
+  assert.equal(app.steps.children[0].classList.contains("selected"), true);
+  assert.deepEqual(messages.map(message => message.key), ["2", "9", "3"]);
+  assert.equal(app.pressKey("Enter"), true);
+  await app.settle();
+  assert.equal(app.storageSets.at(-1).sequence[0], "4");
+  assert.equal(app.steps.children[0].classList.contains("selected"), false);
 
+  app.focusStep(1);
+  app.pressKey("5");
+  app.pressKey("6");
+  await app.settle();
+  assert.equal(app.storageSets.at(-1).sequence[1], "1");
+  app.pointerDown(app.bpm);
+  await app.settle();
+  assert.equal(app.storageSets.at(-1).sequence[1], "6");
+  assert.equal(app.steps.children[1].classList.contains("selected"), false);
+  assert.equal(app.form.submissions || 0, 0);
+});
+
+Deno.test("step button mode advances on pad entry", async () => {
+  const app = await setup({ sendMessage: async () => ({ ok: true }) });
+  app.connect();
+  app.updateState({ playing: false });
+  app.nextStep();
+  app.pressKey("9");
+  await app.settle();
+  assert.equal(app.steps.children[0].children[0].value, "9");
+  assert.equal(app.steps.children[1].classList.contains("selected"), true);
   await app.clickPad("3");
   assert.equal(app.steps.children[1].children[0].value, "3");
   assert.equal(app.steps.children[2].classList.contains("selected"), true);
-  assert.equal(app.activeElement(), app.steps.children[2].children[0]);
-
-  await app.clickPad("4");
-  assert.equal(app.steps.children[2].children[0].value, "4");
-  assert.equal(app.steps.children[3].classList.contains("selected"), true);
-  assert.deepEqual(messages.map(message => message.key), ["2", "9", "3"]);
-
-  app.selectStep(7);
+  app.selectEntryStep(7);
   await app.clickPad("5");
-  await app.settle();
-  assert.equal(app.steps.children[7].children[0].value, "5");
   assert.equal(app.steps.children[0].classList.contains("selected"), true);
   assert.equal(app.form.submissions, 1);
+});
+
+Deno.test("direct edits commit when changing steps and when playback is running", async () => {
+  const messages = [];
+  const app = await setup({
+    saved: { sequence: ["0", "1", "2", "3", "4", "5", "6", "7"] },
+    sendMessage: async (_tab, message) => {
+      messages.push(message);
+      return { ok: true, playing: true, sequence: ["8", "7", "2", "3", "4", "5", "6", "7"] };
+    }
+  });
+  app.connect();
+  app.updateState({ playing: true });
+  app.focusStep(0);
+  app.pressKey("8");
+  await app.settle();
+  assert.equal(messages.some(message => message.type.endsWith(":update")), false);
+
+  app.focusStep(1);
+  await app.settle();
+  assert.equal(messages.some(message =>
+    message.type.endsWith(":update") && message.step === 0 && message.value === "8"
+  ), true);
+  app.pressKey("7");
+  assert.equal(app.pressKey("Tab"), false);
+  await app.settle();
+  assert.equal(messages.some(message =>
+    message.type.endsWith(":update") && message.step === 1 && message.value === "7"
+  ), true);
+  assert.equal(app.steps.children[1].classList.contains("selected"), false);
+});
+
+Deno.test("locking a directly edited step saves its draft first", async () => {
+  const app = await setup({ sendMessage: async () => ({ ok: true }) });
+  app.connect();
+  app.updateState({ playing: false });
+  app.focusStep(0);
+  app.pressKey("8");
+  app.lock(0);
+  await app.settle();
+  assert.equal(app.storageSets.find(value => value.sequence?.[0] === "8")?.sequence[0], "8");
+  assert.equal(app.steps.children[0].children[0].readOnly, true);
 });
 
 Deno.test("space and tab empty selected steps and advance without playing the video", async () => {
@@ -1089,6 +1158,7 @@ Deno.test("space and tab empty selected steps and advance without playing the vi
   });
   app.connect();
   app.updateState({ playing: false, videoPaused: true });
+  app.nextStep();
   app.focusStep(0);
   assert.equal(app.pressKey(" "), true);
   assert.equal(app.steps.children[0].children[0].value, "");
@@ -1103,7 +1173,7 @@ Deno.test("space and tab empty selected steps and advance without playing the vi
   assert.deepEqual(app.storageSets.at(-1).sequence.slice(0, 3), ["", "", "2"]);
   assert.equal(messages.some(message => message.type.endsWith(":video-toggle")), false);
 
-  app.selectStep(7);
+  app.selectEntryStep(7);
   app.padButton("1").focus();
   assert.equal(app.pressKey(" "), true);
   assert.equal(app.steps.children[7].children[0].value, "");
@@ -1118,6 +1188,7 @@ Deno.test("space and tab do not change locked steps or other controls", async ()
   });
   app.connect();
   app.updateState({ playing: false });
+  app.nextStep();
   app.focusStep(0);
   assert.equal(app.pressKey(" "), true);
   assert.equal(app.pressKey("Tab"), true);
@@ -1138,6 +1209,7 @@ Deno.test("emptying a selected step updates the running sequence", async () => {
   });
   app.connect();
   app.updateState({ playing: true });
+  app.nextStep();
   app.focusStep(0);
   app.pressKey("Tab");
   await app.settle();
