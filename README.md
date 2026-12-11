@@ -30,3 +30,8 @@ just as pressing 0-9 keys during vanilla youtube playback, yt step sequencer let
 ### menus
 - **+** button lets you create a new window using a current youtube video tab
 - **down arrow** menu lets you set different stuff, like randomize mode to use empty steps, or close all windows.
+
+### external controls
+- vertical slider for video volume
+- horizontal slider for play speed
+- 0-9, left, right keyboard keys just as vanilla youtube
